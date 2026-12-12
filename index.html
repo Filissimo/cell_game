@@ -1,0 +1,599 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#0b2a3a">
+<title>Клетка</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #061820; color: #dfefff;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden;
+    -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; }
+  #app { display: flex; flex-direction: column; align-items: center; height: 100dvh; width: 100vw; }
+  #hud { width: 100%; box-sizing: border-box; height: 46px; display: flex; align-items: center;
+    justify-content: space-between; gap: 6px; padding: 0 8px; background: #0a2330; font-size: 14px;
+    border-bottom: 1px solid #16404f; }
+  #hud .g { display: flex; gap: 10px; align-items: center; white-space: nowrap; }
+  .bar { display: inline-block; width: 34px; height: 8px; background: #183844; border-radius: 4px; overflow: hidden; vertical-align: middle; }
+  .bar i { display: block; height: 100%; background: #ffd54a; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; vertical-align: -1px; margin-right: 3px; }
+  #ver { opacity: .5; font-size: 11px; }
+  #game { display: block; touch-action: none; }
+  #ctrl { display: block; touch-action: none; flex: 1 1 auto; }
+  #inner { position: fixed; inset: 0; background: rgba(4,16,22,.92); display: none; flex-direction: column;
+    align-items: center; justify-content: center; gap: 18px; text-align: center; padding: 20px; box-sizing: border-box; }
+  #inner button { font-size: 18px; padding: 10px 26px; border-radius: 10px; border: 1px solid #3fa7b8; background: #0f3a48; color: #dfefff; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="hud">
+    <div class="g">
+      <span>❤ <b id="hp">100</b></span>
+      <span>⚡ <span class="bar"><i id="batL"></i></span> <span class="bar"><i id="batR"></i></span></span>
+    </div>
+    <div class="g">
+      <span><span class="dot" style="background:#ffd54a"></span><b id="sE">0</b></span>
+      <span><span class="dot" style="background:#5fe08a"></span><b id="sB">0</b></span>
+      <span><span class="dot" style="background:#c174ff"></span><b id="sP">0</b></span>
+      <span>↓<b id="depth">0</b></span>
+      <span id="ver"></span>
+    </div>
+  </div>
+  <canvas id="game"></canvas>
+  <canvas id="ctrl"></canvas>
+</div>
+<div id="inner">
+  <div style="font-size:22px">Внутренний вид</div>
+  <div style="opacity:.8;max-width:320px">Здесь клетку можно будет перестраивать: органы, каналы, переносчики. Это следующий этап.</div>
+  <button id="innerBack">Назад</button>
+</div>
+<script>
+'use strict';
+const VERSION = '0.1';
+document.getElementById('ver').textContent = 'v' + VERSION;
+
+// ---------- Мир ----------
+const VIEW = 20;            // ширина видимой области в «блоках»; клетка 4 блока = 1/5 экрана
+const CELL_HALF = 2;        // полуразмер клетки (4×4 блока)
+const WORLD_DEPTH = 60;     // средняя глубина дна
+const CHUNK = 16;           // размер куска мира для генерации
+const WORLD_SEED = 12345;
+
+function floorY(x) {
+  return WORLD_DEPTH + 3 * Math.sin(x * 0.07) + 1.6 * Math.sin(x * 0.19 + 1.3) + 0.7 * Math.sin(x * 0.53 + 0.4);
+}
+function hash2(a, b, s) {
+  let h = (a * 374761393 + b * 668265263 + s * 2147483647) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return (h ^ (h >>> 16)) >>> 0;
+}
+function rng(seed) {
+  let t = seed >>> 0;
+  return function () {
+    t = (t + 0x6D2B79F5) >>> 0;
+    let r = Math.imul(t ^ (t >>> 15), 1 | t);
+    r ^= r + Math.imul(r ^ (r >>> 7), 61 | r);
+    return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function gauss(r) { return (r() + r() + r() - 1.5) * 1.15; }
+
+// Вещества: 0 — энергия, 1 — строительное, 2 — яд, 3 — муть (просто показывает течение)
+const COLORS = ['#ffd54a', '#5fe08a', '#c174ff'];
+const chunks = new Map();       // загруженные куски
+const eaten = new Map();        // изменения мира: какие частицы съедены (хранится всегда)
+
+function genChunk(cx, cy) {
+  const r = rng(hash2(cx, cy, WORLD_SEED));
+  const parts = [];
+  const x0 = cx * CHUNK, y0 = cy * CHUNK;
+  const ate = eaten.get(cx + ',' + cy);
+  let id = 0;
+  const push = (x, y, t) => {
+    const myId = id++;
+    if (y < 0.3 || y > floorY(x) - 0.3) return;
+    if (ate && ate.has(myId)) return;
+    parts.push({ x, y, t, id: myId });
+  };
+  // пятна растворённых веществ
+  const blobs = 4;
+  for (let b = 0; b < blobs; b++) {
+    const bx = x0 + r() * CHUNK, by = y0 + r() * CHUNK;
+    const depthT = Math.min(1, Math.max(0, by / WORLD_DEPTH));
+    const wE = (1 - depthT) * 2 + 0.3, wB = depthT * 2 + 0.3, wP = 0.7;
+    const q = r() * (wE + wB + wP);
+    const t = q < wE ? 0 : q < wE + wB ? 1 : 2;
+    const n = 8 + Math.floor(r() * 10);
+    for (let k = 0; k < n; k++) push(bx + gauss(r) * 0.9, by + gauss(r) * 0.9, t);
+  }
+  // муть
+  for (let k = 0; k < 55; k++) push(x0 + r() * CHUNK, y0 + r() * CHUNK, 3);
+  return { cx, cy, parts };
+}
+function updateChunks() {
+  const ccx = Math.floor(cell.x / CHUNK), ccy = Math.floor(cell.y / CHUNK);
+  const need = new Set();
+  for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+    const cx = ccx + dx, cy = ccy + dy;
+    if (cy < 0 || cy * CHUNK > WORLD_DEPTH + 8) continue;
+    const key = cx + ',' + cy;
+    need.add(key);
+    if (!chunks.has(key)) chunks.set(key, genChunk(cx, cy));
+  }
+  for (const key of chunks.keys()) if (!need.has(key)) chunks.delete(key);
+}
+function markEaten(ch, p) {
+  const key = ch.cx + ',' + ch.cy;
+  let s = eaten.get(key);
+  if (!s) { s = new Set(); eaten.set(key, s); }
+  s.add(p.id);
+}
+
+// ---------- Клетка ----------
+const cell = {
+  x: 0, y: 14, vx: 0, vy: 0, a: 0, w: 0,
+  mass: 3, inertia: 6,
+  legLen: 1.6, legPhase: [0, 0], legS: [0, 0],
+  bat: [100, 100], batMax: 100,
+  hp: 100, stock: [0, 0, 0],
+  mouthOpen: 0,
+};
+const G_NET = 0.3;       // клетка чуть тяжелее воды
+const DRAG = 2.5, ANG_DRAG = 2.6;
+const LEG_FORCE = 6;
+const BAT_DRAIN = 11, BAT_CHARGE = 4; // заряд пока восстанавливается сам (позже — переносчик)
+
+function toLocal(x, y) {
+  const dx = x - cell.x, dy = y - cell.y, c = Math.cos(cell.a), s = Math.sin(cell.a);
+  return [dx * c + dy * s, -dx * s + dy * c];
+}
+function toWorld(lx, ly) {
+  const c = Math.cos(cell.a), s = Math.sin(cell.a);
+  return [cell.x + lx * c - ly * s, cell.y + lx * s + ly * c];
+}
+
+// ---------- Жидкость (окно вокруг клетки) ----------
+const N = 64, H = 0.5;     // 64×64 ячейки по полблока = окно 32 блока
+const SZ = N * N;
+let gx0 = 0, gy0 = 0;
+let U = new Float32Array(SZ), V = new Float32Array(SZ);
+let U0 = new Float32Array(SZ), V0 = new Float32Array(SZ);
+const P = new Float32Array(SZ), DIV = new Float32Array(SZ);
+const SOLID = new Uint8Array(SZ); // 1 — дно/воздух, 2 — тело клетки
+const BU = new Float32Array(SZ), BV = new Float32Array(SZ);
+
+function recenterGrid() {
+  const nx = Math.floor(cell.x / H) - N / 2, ny = Math.floor(cell.y / H) - N / 2;
+  const dx = nx - gx0, dy = ny - gy0;
+  if (dx === 0 && dy === 0) return;
+  U0.fill(0); V0.fill(0);
+  for (let j = 0; j < N; j++) {
+    const sj = j + dy; if (sj < 0 || sj >= N) continue;
+    for (let i = 0; i < N; i++) {
+      const si = i + dx; if (si < 0 || si >= N) continue;
+      U0[i + j * N] = U[si + sj * N]; V0[i + j * N] = V[si + sj * N];
+    }
+  }
+  [U, U0] = [U0, U]; [V, V0] = [V0, V];
+  gx0 = nx; gy0 = ny;
+}
+function sampleGrid(A, gx, gy) {
+  if (gx < 0) gx = 0; if (gy < 0) gy = 0;
+  if (gx > N - 1.001) gx = N - 1.001; if (gy > N - 1.001) gy = N - 1.001;
+  const i = gx | 0, j = gy | 0, fx = gx - i, fy = gy - j, k = i + j * N;
+  return (A[k] * (1 - fx) + A[k + 1] * fx) * (1 - fy) + (A[k + N] * (1 - fx) + A[k + N + 1] * fx) * fy;
+}
+function fluidVel(x, y) {
+  const gx = x / H - gx0 - 0.5, gy = y / H - gy0 - 0.5;
+  if (gx < 0 || gy < 0 || gx > N - 1 || gy > N - 1) return [0, 0];
+  return [sampleGrid(U, gx, gy), sampleGrid(V, gx, gy)];
+}
+function addFluidImpulse(x, y, ix, iy, rad) {
+  const gcx = x / H - gx0 - 0.5, gcy = y / H - gy0 - 0.5, gr = rad / H;
+  const i0 = Math.max(1, Math.floor(gcx - gr)), i1 = Math.min(N - 2, Math.ceil(gcx + gr));
+  const j0 = Math.max(1, Math.floor(gcy - gr)), j1 = Math.min(N - 2, Math.ceil(gcy + gr));
+  for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+    const d2 = ((i - gcx) ** 2 + (j - gcy) ** 2) / (gr * gr);
+    if (d2 >= 1) continue;
+    const k = i + j * N; if (SOLID[k]) continue;
+    const f = 1 - d2;
+    U[k] += ix * f; V[k] += iy * f;
+  }
+}
+function buildSolids() {
+  for (let j = 0; j < N; j++) {
+    const wy = (gy0 + j + 0.5) * H;
+    for (let i = 0; i < N; i++) {
+      const wx = (gx0 + i + 0.5) * H, k = i + j * N;
+      if (wy < 0 || wy > floorY(wx)) { SOLID[k] = 1; BU[k] = 0; BV[k] = 0; continue; }
+      const [lx, ly] = toLocal(wx, wy);
+      if (Math.abs(lx) < CELL_HALF && Math.abs(ly) < CELL_HALF) {
+        SOLID[k] = 2;
+        const rx = wx - cell.x, ry = wy - cell.y;
+        BU[k] = cell.vx - cell.w * ry; BV[k] = cell.vy + cell.w * rx;
+      } else SOLID[k] = 0;
+    }
+  }
+}
+function applySolids() {
+  for (let k = 0; k < SZ; k++) if (SOLID[k]) { U[k] = BU[k]; V[k] = BV[k]; }
+}
+function stepFluid(dt) {
+  buildSolids();
+  applySolids();
+  // перенос (полу-лагранжев)
+  U0.set(U); V0.set(V);
+  const s = dt / H;
+  for (let j = 1; j < N - 1; j++) for (let i = 1; i < N - 1; i++) {
+    const k = i + j * N; if (SOLID[k]) continue;
+    const px = i - U0[k] * s, py = j - V0[k] * s;
+    U[k] = sampleGrid(U0, px, py); V[k] = sampleGrid(V0, px, py);
+  }
+  applySolids();
+  // несжимаемость
+  for (let j = 1; j < N - 1; j++) for (let i = 1; i < N - 1; i++) {
+    const k = i + j * N;
+    DIV[k] = SOLID[k] ? 0 : -0.5 * (U[k + 1] - U[k - 1] + V[k + N] - V[k - N]);
+    P[k] = 0;
+  }
+  for (let it = 0; it < 18; it++) {
+    for (let j = 1; j < N - 1; j++) for (let i = 1; i < N - 1; i++) {
+      const k = i + j * N; if (SOLID[k]) continue;
+      const pc = P[k];
+      const pl = SOLID[k - 1] ? pc : P[k - 1], pr = SOLID[k + 1] ? pc : P[k + 1];
+      const pd = SOLID[k - N] ? pc : P[k - N], pu = SOLID[k + N] ? pc : P[k + N];
+      P[k] = (DIV[k] + pl + pr + pd + pu) * 0.25;
+    }
+  }
+  for (let j = 1; j < N - 1; j++) for (let i = 1; i < N - 1; i++) {
+    const k = i + j * N; if (SOLID[k]) continue;
+    const pc = P[k];
+    const pl = SOLID[k - 1] ? pc : P[k - 1], pr = SOLID[k + 1] ? pc : P[k + 1];
+    const pd = SOLID[k - N] ? pc : P[k - N], pu = SOLID[k + N] ? pc : P[k + N];
+    U[k] -= 0.5 * (pr - pl); V[k] -= 0.5 * (pu - pd);
+  }
+  applySolids();
+  // вдали от клетки вода успокаивается и замирает
+  const half = N / 2;
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+    const k = i + j * N; if (SOLID[k] === 2) continue;
+    const d = Math.max(Math.abs(i + 0.5 - half), Math.abs(j + 0.5 - half)) / half;
+    let f = 0.996;
+    if (d > 0.62) f *= 1 - Math.min(1, (d - 0.62) / 0.38) * 0.12;
+    if (i === 0 || j === 0 || i === N - 1 || j === N - 1) f = 0;
+    U[k] *= f; V[k] *= f;
+  }
+}
+
+// ---------- Управление ----------
+const input = { up: false, down: false, left: false, right: false, mouth: false };
+const keyMap = { ArrowUp: 'up', KeyW: 'up', ArrowDown: 'down', KeyS: 'down', ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right', Space: 'mouth' };
+addEventListener('keydown', e => { const k = keyMap[e.code]; if (k) { input['k_' + k] = true; e.preventDefault(); } });
+addEventListener('keyup', e => { const k = keyMap[e.code]; if (k) { input['k_' + k] = false; e.preventDefault(); } });
+
+// ---------- Шаг игры ----------
+function stepCell(dt) {
+  // что делает каждая лапка: +1 гребёт назад (клетка вперёд), −1 наоборот
+  let L = 0, R = 0;
+  if (input.up) { L += 1; R += 1; }
+  if (input.down) { L -= 1; R -= 1; }
+  if (input.left) { R += 1; L -= 1; }
+  if (input.right) { L += 1; R -= 1; }
+  L = Math.max(-1, Math.min(1, L)); R = Math.max(-1, Math.min(1, R));
+  const want = [L, R];
+  const fwd = [Math.sin(cell.a), -Math.cos(cell.a)];
+  let thrust = 0, torque = 0;
+  for (let side = 0; side < 2; side++) {
+    let s = want[side];
+    cell.bat[side] = Math.min(cell.batMax, cell.bat[side] + BAT_CHARGE * dt);
+    if (s !== 0) {
+      const cost = BAT_DRAIN * dt * (cell.legLen / 1.6);
+      if (cell.bat[side] >= cost) cell.bat[side] -= cost; else s = 0;
+    }
+    cell.legS[side] = s;
+    if (s !== 0) cell.legPhase[side] += dt * 9;
+    const pulse = 0.55 + 0.45 * Math.max(0, Math.sin(cell.legPhase[side]));
+    const f = s * LEG_FORCE * (cell.legLen / 1.6) * pulse;
+    thrust += f;
+    torque += (side === 0 ? 1 : -1) * f * (CELL_HALF + cell.legLen * 0.5);
+    // лапка отталкивает воду назад
+    if (s !== 0) {
+      const lx = (side === 0 ? -1 : 1) * (CELL_HALF + cell.legLen * 0.8);
+      const [tx, ty] = toWorld(lx, 0.3);
+      addFluidImpulse(tx, ty, -fwd[0] * s * 7 * pulse * dt, -fwd[1] * s * 7 * pulse * dt, 1.1);
+    }
+  }
+  // сопротивление воды — относительно окружающего течения
+  let ax = 0, ay = 0;
+  for (let k = 0; k < 8; k++) {
+    const ang = k * Math.PI / 4;
+    const [vx, vy] = fluidVel(cell.x + Math.cos(ang) * 5.5, cell.y + Math.sin(ang) * 5.5);
+    ax += vx; ay += vy;
+  }
+  ax /= 8; ay /= 8;
+  let fx = fwd[0] * thrust - DRAG * (cell.vx - ax);
+  let fy = fwd[1] * thrust - DRAG * (cell.vy - ay) + G_NET * cell.mass;
+  cell.vx += fx / cell.mass * dt; cell.vy += fy / cell.mass * dt;
+  cell.w += (torque / cell.inertia - ANG_DRAG * cell.w) * dt;
+  cell.x += cell.vx * dt; cell.y += cell.vy * dt; cell.a += cell.w * dt;
+
+  // дно и поверхность
+  for (const [cx, cy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+    const [px, py] = toWorld(cx * CELL_HALF, cy * CELL_HALF);
+    const fl = floorY(px);
+    if (py > fl) { cell.y -= py - fl; if (cell.vy > 0) cell.vy *= -0.1; cell.vx *= 0.97; cell.w *= 0.95; }
+    if (py < 0) { cell.y -= py; if (cell.vy < 0) cell.vy *= -0.1; }
+  }
+
+  // рот
+  cell.mouthOpen += ((input.mouth ? 1 : 0) - cell.mouthOpen) * Math.min(1, dt * 10);
+  if (input.mouth) {
+    const [mx, my] = toWorld(0, -CELL_HALF - 0.8);
+    addFluidImpulse(mx, my, fwd[0] * -3 * dt, fwd[1] * -3 * dt, 1.4);
+  }
+}
+
+function stepParticles(dt) {
+  const open = cell.mouthOpen > 0.5;
+  for (const ch of chunks.values()) {
+    const ps = ch.parts;
+    for (let n = ps.length - 1; n >= 0; n--) {
+      const p = ps[n];
+      const [vx, vy] = fluidVel(p.x, p.y);
+      p.x += vx * dt; p.y += vy * dt;
+      const dx = p.x - cell.x, dy = p.y - cell.y;
+      if (dx * dx + dy * dy > 30) continue;
+      let [lx, ly] = toLocal(p.x, p.y);
+      // засасывание в открытый рот
+      if (open && p.t !== 3 && ly < -1 && ly > -4.5 && Math.abs(lx) < 2.2) {
+        const tx = -lx, ty = (-CELL_HALF + 0.3) - ly, d = Math.hypot(tx, ty) || 1;
+        lx += tx / d * 2.4 * dt; ly += ty / d * 2.4 * dt;
+      }
+      const inside = Math.abs(lx) < CELL_HALF + 0.08 && Math.abs(ly) < CELL_HALF + 0.08;
+      if (inside) {
+        if (open && p.t !== 3 && Math.abs(lx) < 1 && ly < 0) {
+          if (ly > -CELL_HALF + 0.25) {
+            cell.stock[p.t]++; markEaten(ch, p); ps.splice(n, 1); continue;
+          }
+        } else {
+          const px = CELL_HALF + 0.08 - Math.abs(lx), py = CELL_HALF + 0.08 - Math.abs(ly);
+          if (px < py) lx = Math.sign(lx || 1) * (CELL_HALF + 0.08); else ly = Math.sign(ly || 1) * (CELL_HALF + 0.08);
+        }
+      }
+      const [wx, wy] = toWorld(lx, ly);
+      p.x = wx; p.y = wy;
+    }
+  }
+}
+
+// ---------- Рисование ----------
+const gc = document.getElementById('game'), g = gc.getContext('2d');
+const cc = document.getElementById('ctrl'), c2 = cc.getContext('2d');
+let S = 300, CW = 300, CH = 200, DPR = 1;
+
+function layout() {
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  const vw = window.innerWidth, vh = window.innerHeight;
+  const hud = 46, minCtrl = 170;
+  S = Math.floor(Math.min(vw, vh - hud - minCtrl));
+  gc.style.width = S + 'px'; gc.style.height = S + 'px';
+  gc.width = S * DPR; gc.height = S * DPR;
+  CW = vw; CH = vh - hud - S;
+  cc.style.width = CW + 'px'; cc.style.height = CH + 'px';
+  cc.width = CW * DPR; cc.height = CH * DPR;
+}
+addEventListener('resize', layout);
+
+function drawGame(time) {
+  const sc = S / VIEW;
+  g.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const camX = cell.x, camY = cell.y;
+  const W2 = (x) => (x - camX) * sc + S / 2, H2 = (y) => (y - camY) * sc + S / 2;
+  // вода: светлее у поверхности
+  const top = camY - VIEW / 2, bot = camY + VIEW / 2;
+  const grad = g.createLinearGradient(0, 0, 0, S);
+  const col = (y) => { const t = Math.min(1, Math.max(0, y / WORLD_DEPTH)); return `rgb(${Math.round(30 - 22 * t)},${Math.round(110 - 70 * t)},${Math.round(140 - 75 * t)})`; };
+  grad.addColorStop(0, col(top)); grad.addColorStop(1, col(bot));
+  g.fillStyle = grad; g.fillRect(0, 0, S, S);
+  // воздух над поверхностью
+  if (top < 0) {
+    g.fillStyle = '#9fd3ea';
+    g.beginPath(); g.moveTo(0, 0);
+    for (let px = 0; px <= S; px += 6) {
+      const wx = camX + (px - S / 2) / sc;
+      g.lineTo(px, H2(0.12 * Math.sin(wx * 0.9 + time * 1.6)));
+    }
+    g.lineTo(S, 0); g.closePath(); g.fill();
+    g.strokeStyle = 'rgba(255,255,255,.7)'; g.lineWidth = 2; g.stroke();
+  }
+  // муть и вещества
+  for (const ch of chunks.values()) for (const p of ch.parts) {
+    if (p.t !== 3) continue;
+    const x = W2(p.x), y = H2(p.y);
+    if (x < -5 || y < -5 || x > S + 5 || y > S + 5) continue;
+    g.fillStyle = 'rgba(210,240,255,.35)';
+    g.fillRect(x - 1, y - 1, 2, 2);
+  }
+  g.globalAlpha = 0.45;
+  for (const ch of chunks.values()) for (const p of ch.parts) {
+    if (p.t === 3) continue;
+    const x = W2(p.x), y = H2(p.y);
+    if (x < -20 || y < -20 || x > S + 20 || y > S + 20) continue;
+    g.fillStyle = COLORS[p.t];
+    g.beginPath(); g.arc(x, y, sc * 0.33, 0, 6.283); g.fill();
+  }
+  g.globalAlpha = 1;
+  // дно
+  if (bot > WORLD_DEPTH - 6) {
+    g.fillStyle = '#6b5a3a';
+    g.beginPath(); g.moveTo(0, S);
+    for (let px = 0; px <= S; px += 4) g.lineTo(px, H2(floorY(camX + (px - S / 2) / sc)));
+    g.lineTo(S, S); g.closePath(); g.fill();
+    g.strokeStyle = '#a08a5a'; g.lineWidth = 2; g.stroke();
+  }
+  drawCell(sc, time);
+}
+
+function drawCell(sc, time) {
+  g.save();
+  g.translate(S / 2, S / 2);
+  g.rotate(cell.a);
+  g.scale(sc, sc);
+  // лапки
+  for (let side = 0; side < 2; side++) {
+    const dir = side === 0 ? -1 : 1;
+    const act = cell.legS[side] !== 0;
+    const sw = act ? 0.55 * Math.sin(cell.legPhase[side]) : 0.08 * Math.sin(time * 2 + side);
+    const ang = (side === 0 ? Math.PI : 0) + dir * sw;
+    const bx = dir * CELL_HALF, by = 0.3;
+    const tx = bx + Math.cos(ang) * cell.legLen, ty = by + Math.sin(ang) * cell.legLen;
+    g.strokeStyle = '#2f8f7f'; g.lineCap = 'round'; g.lineWidth = 0.42;
+    g.beginPath(); g.moveTo(bx, by); g.lineTo(tx, ty); g.stroke();
+    g.fillStyle = '#41b39d';
+    g.beginPath(); g.ellipse(tx, ty, 0.45, 0.22, ang + Math.PI / 2, 0, 6.283); g.fill();
+    // батарейка рядом с лапкой
+    const bf = cell.bat[side] / cell.batMax;
+    g.fillStyle = '#123'; g.fillRect(dir * (CELL_HALF - 0.95) - 0.25, 0.6, 0.5, 0.9);
+    g.fillStyle = bf > 0.25 ? '#ffd54a' : '#ff7a4a';
+    g.fillRect(dir * (CELL_HALF - 0.95) - 0.2, 0.65 + 0.8 * (1 - bf), 0.4, 0.8 * bf);
+  }
+  // шипы спереди
+  g.fillStyle = '#d9e6e0';
+  for (const sx of [-1, 1]) {
+    g.beginPath();
+    g.moveTo(sx * 1.55, -CELL_HALF); g.lineTo(sx * 1.85, -CELL_HALF - 0.9); g.lineTo(sx * 1.95, -CELL_HALF);
+    g.closePath(); g.fill();
+  }
+  // блоки 4×4
+  for (let by = 0; by < 4; by++) for (let bx = 0; bx < 4; bx++) {
+    const x = bx - 2, y = by - 2;
+    const edge = bx === 0 || by === 0 || bx === 3 || by === 3;
+    const mouth = by === 0 && (bx === 1 || bx === 2);
+    if (mouth) {
+      g.fillStyle = '#1d6b62'; g.fillRect(x, y, 1, 1);
+      const o = cell.mouthOpen;
+      g.fillStyle = '#0a1f22';
+      const gapW = 0.25 + 0.75 * o;
+      g.fillRect(bx === 1 ? x + 1 - gapW : x, y, gapW, 0.35 + 0.65 * o);
+      continue;
+    }
+    g.fillStyle = edge ? '#2a9d8c' : '#7fd1b9';
+    g.fillRect(x, y, 1, 1);
+  }
+  g.strokeStyle = 'rgba(5,40,40,.55)'; g.lineWidth = 0.05;
+  for (let i = -2; i <= 2; i++) {
+    g.beginPath(); g.moveTo(i, -2); g.lineTo(i, 2); g.stroke();
+    g.beginPath(); g.moveTo(-2, i); g.lineTo(2, i); g.stroke();
+  }
+  g.strokeStyle = '#0d4b45'; g.lineWidth = 0.12; g.strokeRect(-2, -2, 4, 4);
+  g.restore();
+}
+
+// ---------- Кнопки ----------
+const pointers = new Map();
+function regionAt(x, y) {
+  const cx = CW / 2, cy = CH / 2;
+  const r = Math.min(CW, CH) * 0.17;
+  if ((x - cx) ** 2 + (y - cy) ** 2 < r * r) return 'mouth';
+  const nx = (x - cx) / CW, ny = (y - cy) / CH;
+  if (Math.abs(ny) > Math.abs(nx)) return ny < 0 ? 'up' : 'down';
+  return nx < 0 ? 'left' : 'right';
+}
+function refreshInput() {
+  const k = new Set(pointers.values());
+  for (const n of ['up', 'down', 'left', 'right', 'mouth']) input['t_' + n] = k.has(n);
+}
+function cpos(e) { const r = cc.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
+cc.addEventListener('pointerdown', e => { cc.setPointerCapture(e.pointerId); pointers.set(e.pointerId, regionAt(...cpos(e))); refreshInput(); e.preventDefault(); });
+cc.addEventListener('pointermove', e => { if (!pointers.has(e.pointerId)) return; pointers.set(e.pointerId, regionAt(...cpos(e))); refreshInput(); });
+const endP = e => { pointers.delete(e.pointerId); refreshInput(); };
+cc.addEventListener('pointerup', endP); cc.addEventListener('pointercancel', endP);
+
+
+function drawControls() {
+  c2.setTransform(DPR, 0, 0, DPR, 0, 0);
+  c2.fillStyle = '#0a2330'; c2.fillRect(0, 0, CW, CH);
+  const cx = CW / 2, cy = CH / 2;
+  const tri = { up: [[0, 0], [CW, 0]], right: [[CW, 0], [CW, CH]], down: [[CW, CH], [0, CH]], left: [[0, CH], [0, 0]] };
+  for (const n in tri) {
+    const on = active(n);
+    c2.fillStyle = on ? '#1d5568' : '#0f3140';
+    c2.beginPath(); c2.moveTo(cx, cy); c2.lineTo(...tri[n][0]); c2.lineTo(...tri[n][1]); c2.closePath(); c2.fill();
+    c2.strokeStyle = '#06161d'; c2.lineWidth = 3; c2.stroke();
+  }
+  const arrow = (x, y, ang) => {
+    c2.save(); c2.translate(x, y); c2.rotate(ang);
+    c2.fillStyle = '#bfe6f2';
+    c2.beginPath(); c2.moveTo(0, -16); c2.lineTo(14, 8); c2.lineTo(-14, 8); c2.closePath(); c2.fill();
+    c2.restore();
+  };
+  arrow(cx, CH * 0.16, 0); arrow(cx, CH * 0.84, Math.PI);
+  arrow(CW * 0.12, cy, -Math.PI / 2); arrow(CW * 0.88, cy, Math.PI / 2);
+  const r = Math.min(CW, CH) * 0.17;
+  c2.fillStyle = active('mouth') ? '#2a9d8c' : '#164a52';
+  c2.beginPath(); c2.arc(cx, cy, r, 0, 6.283); c2.fill();
+  c2.strokeStyle = '#7fd1b9'; c2.lineWidth = 3; c2.stroke();
+  c2.fillStyle = '#dfefff'; c2.font = `bold ${Math.round(r * 0.42)}px system-ui`;
+  c2.textAlign = 'center'; c2.textBaseline = 'middle';
+  c2.fillText('РОТ', cx, cy);
+}
+function active(n) { return !!input['t_' + n] || !!input['k_' + n]; }
+
+
+// ---------- Внутренний вид ----------
+const innerEl = document.getElementById('inner');
+let paused = false;
+gc.addEventListener('pointerdown', e => {
+  const r = gc.getBoundingClientRect(), sc = S / VIEW;
+  const wx = cell.x + (e.clientX - r.left - S / 2) / sc, wy = cell.y + (e.clientY - r.top - S / 2) / sc;
+  const [lx, ly] = toLocal(wx, wy);
+  if (Math.abs(lx) < CELL_HALF + 0.3 && Math.abs(ly) < CELL_HALF + 0.3) {
+    paused = true; innerEl.style.display = 'flex';
+    for (const n of ['up', 'down', 'left', 'right', 'mouth']) { input[n] = false; input['k_' + n] = false; }
+    pointers.clear(); refreshInput();
+  }
+});
+document.getElementById('innerBack').onclick = () => { paused = false; innerEl.style.display = 'none'; };
+
+// ---------- HUD ----------
+const $ = id => document.getElementById(id);
+function drawHud() {
+  $('hp').textContent = Math.round(cell.hp);
+  $('batL').style.width = (cell.bat[0] / cell.batMax * 100) + '%';
+  $('batR').style.width = (cell.bat[1] / cell.batMax * 100) + '%';
+  $('sE').textContent = cell.stock[0]; $('sB').textContent = cell.stock[1]; $('sP').textContent = cell.stock[2];
+  $('depth').textContent = Math.max(0, Math.round(cell.y));
+}
+
+// ---------- Цикл ----------
+const DT = 1 / 60;
+let acc = 0, last = performance.now(), simTime = 0;
+function frame(now) {
+  let el = (now - last) / 1000; last = now;
+  if (el > 0.1) el = 0.1;
+  if (!paused) {
+    acc += el;
+    for (const n of ['up', 'down', 'left', 'right', 'mouth']) input[n] = active(n);
+    while (acc >= DT) {
+      recenterGrid();
+      stepCell(DT);
+      stepFluid(DT);
+      stepParticles(DT);
+      simTime += DT; acc -= DT;
+    }
+    updateChunks();
+  }
+  drawGame(simTime);
+  drawControls();
+  drawHud();
+  requestAnimationFrame(frame);
+}
+layout();
+gx0 = Math.floor(cell.x / H) - N / 2; gy0 = Math.floor(cell.y / H) - N / 2;
+updateChunks();
+requestAnimationFrame(frame);
+window.__game = { cell, input, chunks };
+</script>
+</body>
+</html>
